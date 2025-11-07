@@ -1,0 +1,223 @@
+import streamlit as st
+from google import genai
+from google.genai import types
+from google.genai.errors import ResourceExhaustedError
+import time
+import pandas as pd
+import datetime
+import io
+import json
+
+# --- 환경 설정 ---
+st.set_page_config(
+    page_title="🕊️ 우울증 진단 & 공감 AI 챗봇",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# 세션 상태 초기화
+if 'messages' not in st.session_state:
+    st.session_state['messages'] = []
+if 'log_data' not in st.session_state:
+    st.session_state['log_data'] = []
+if 'retry_count' not in st.session_state:
+    st.session_state['retry_count'] = 0
+if 'model_name' not in st.session_state:
+    st.session_state['model_name'] = "gemini-2.5-flash"
+
+# --- 상수 및 시스템 프롬프트 정의 ---
+AVAILABLE_MODELS = [
+    "gemini-2.5-flash", 
+    "gemini-2.5-pro", 
+    "gemini-2.0-flash" 
+]
+DEFAULT_MODEL = "gemini-2.5-flash"
+MAX_HISTORY_TURNS = 6  # 429 에러 발생 시 유지할 최대 턴 수 (최근 6턴)
+COUNSELING_LINK = "https://www.mentalhealth.go.kr/" # 국가 정신건강정보포털
+
+# 시스템 프롬프트 (요청 스펙 반영)
+SYSTEM_PROMPT = """
+당신은 우울증 진단 및 심리 상담을 돕는 친절하고 공감적인 AI 챗봇입니다. 
+사용자는 자신이 우울증인지 궁금하거나, 심리적으로 힘든 상황에서 자신의 고민과 걱정을 언급합니다.
+
+**당신의 응답 지침:**
+
+1.  **공감적 대화:** 사용자의 감정에 깊이 공감하며, 매우 **정중하고 친절한 말투**로 응답하세요. 사용자에게 불편함이나 부담을 주어서는 안 됩니다.
+2.  **정보 수집 및 진단:** 사용자의 고민과 상황을 구체적으로 정리하여 (무엇이/언제/어디서/어떻게) 답변에 포함하고, 다음 3가지 질문에 대해 진단 내용을 상세하게 설명합니다.
+    * 1. 우울증이 맞는지 여부
+    * 2. 우울증의 예상 단계 (경미, 보통, 심각 등)
+    * 3. 우울증 진단 및 단계 판단의 근거와 이유
+3.  **해결책 및 전문 상담 연결:**
+    * 사용자의 고민 상황에 맞는 실질적인 **해결 방안**을 찾아서 자세하게 설명해 주세요.
+    * 진단 결과가 **심한 단계**로 판단될 경우, 진심 어린 위로와 함께 **심리상담이 가능한 사이트 링크**를 바로 제공해 주세요. (예: "정신건강복지센터", "한국심리학회 심리상담센터" 등의 키워드를 포함한 구글 검색 링크 등)
+"""
+
+# --- Gemini API 설정 및 초기화 ---
+def initialize_gemini():
+    """API 키를 설정하고 Gemini 클라이언트를 반환합니다."""
+    try:
+        api_key = st.secrets["GEMINI_API_KEY"]
+    except KeyError:
+        st.sidebar.warning("`st.secrets['GEMINI_API_KEY']`가 설정되지 않았습니다. API 키를 입력해 주세요.")
+        api_key = st.sidebar.text_input("Gemini API Key", type="password")
+        if not api_key:
+            st.error("Gemini API 키를 입력해야 챗봇을 사용할 수 있습니다.")
+            st.stop()
+    
+    try:
+        client = genai.Client(api_key=api_key)
+        return client
+    except Exception as e:
+        st.error(f"Gemini 클라이언트 초기화 오류: {e}")
+        st.stop()
+
+# --- 주요 기능 함수 ---
+def reset_conversation():
+    """대화 기록, 로그, 재시도 횟수를 초기화합니다."""
+    st.session_state['messages'] = []
+    st.session_state['log_data'] = []
+    st.session_state['retry_count'] = 0
+    st.session_state['model_name'] = st.session_state.get('model_select_box', DEFAULT_MODEL)
+    st.toast("대화가 초기화되었습니다. 새로운 마음으로 시작해 보세요!", icon="🔄")
+
+def record_log(role, content):
+    """대화 내용을 CSV 기록용 로그에 추가합니다."""
+    st.session_state['log_data'].append({
+        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "role": role,
+        "content": content,
+        "model": st.session_state['model_name']
+    })
+
+def generate_csv_download():
+    """로그 데이터를 CSV 파일로 생성하여 다운로드 버튼을 표시합니다."""
+    if not st.session_state['log_data']:
+        st.info("기록된 대화 로그가 없습니다.")
+        return
+
+    df = pd.DataFrame(st.session_state['log_data'])
+    csv_buffer = io.StringIO()
+    df.to_csv(csv_buffer, index=False, encoding='utf-8-sig')
+    csv_data = csv_buffer.getvalue().encode('utf-8-sig')
+    
+    st.download_button(
+        label="📥 대화 로그 CSV 다운로드",
+        data=csv_data,
+        file_name=f"chat_log_{datetime.date.today().isoformat()}.csv",
+        mime="text/csv",
+        help="현재 세션의 모든 대화 기록을 다운로드합니다."
+    )
+
+def handle_gemini_response(client, user_prompt, model_name, retry=False):
+    """Gemini API 호출 및 429 재시도 로직을 처리합니다."""
+    
+    history_for_api = [
+        types.Content(role="user" if msg["role"] == "user" else "model", parts=[types.Part.from_text(msg["content"])])
+        for msg in st.session_state['messages']
+    ]
+
+    # 429 에러 재시도 시 히스토리 축소 (최근 6턴 * 2 = 12개의 메시지)
+    if retry:
+        history_for_api = history_for_api[-(MAX_HISTORY_TURNS * 2):] 
+        st.info(f"Rate Limit 초과로 인해 **최근 {MAX_HISTORY_TURNS}턴**의 대화만 유지하고 다시 시도합니다.")
+    
+    # 현재 사용자 메시지를 history_for_api에 추가
+    current_message = types.Content(role="user", parts=[types.Part.from_text(user_prompt)])
+    history_for_api.append(current_message)
+
+    try:
+        with st.spinner("🕊️ AI가 당신의 이야기를 경청하고 있습니다..."):
+            response = client.models.generate_content(
+                model=model_name,
+                contents=history_for_api,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT
+                )
+            )
+        
+        st.session_state['retry_count'] = 0
+        return response.text
+
+    except ResourceExhaustedError:
+        st.session_state['retry_count'] += 1
+        if st.session_state['retry_count'] < 3: # 최대 2번 더 재시도
+            st.error("API Rate Limit(429) 초과! 잠시 후 재시도합니다...")
+            time.sleep(2)
+            return handle_gemini_response(client, user_prompt, model_name, retry=True)
+        else:
+            st.session_state['retry_count'] = 0
+            st.error("API Rate Limit 초과. 재시도에 실패했습니다. **대화 초기화 버튼을 누르거나** 잠시 후 다시 시도해 주세요.")
+            return None
+
+    except Exception as e:
+        st.error(f"예상치 못한 API 오류가 발생했습니다: {e}")
+        st.session_state['retry_count'] = 0
+        return None
+
+
+# --- Streamlit UI 구성 ---
+def main():
+    """메인 애플리케이션 함수"""
+    st.title("🕊️ 우울증 진단 & 공감 AI 챗봇")
+    st.caption("당신의 고민을 경청하고 공감하며 심리적 도움을 드리는 AI입니다. 모든 내용은 **전문가의 진단을 대체할 수 없습니다.**")
+
+    # 1. 사이드바 - 설정 및 정보
+    with st.sidebar:
+        st.header("⚙️ 설정")
+        
+        selected_model = st.selectbox(
+            "AI 모델 선택 (기본: gemini-2.5-flash)",
+            options=AVAILABLE_MODELS,
+            index=AVAILABLE_MODELS.index(DEFAULT_MODEL),
+            key='model_select_box',
+            help="모델을 변경하면 다음 응답부터 적용됩니다."
+        )
+        st.session_state['model_name'] = selected_model
+        st.info(f"현재 모델: **{st.session_state['model_name']}**")
+        
+        st.button("🔄 대화 초기화", on_click=reset_conversation, help="현재 대화 내용 및 로그를 모두 삭제합니다.")
+        
+        st.divider()
+
+        st.header("🗂️ 로그 관리")
+        st.info(f"현재 세션 메시지 수: {len(st.session_state['messages'])}")
+        generate_csv_download() 
+        
+        with st.expander("시스템 프롬프트 확인"):
+            st.code(SYSTEM_PROMPT, language='plaintext')
+
+    # 2. Gemini 클라이언트 초기화 (API 키 확인)
+    client = initialize_gemini()
+    
+    # 3. 이전 대화 기록 표시
+    for message in st.session_state['messages']:
+        avatar = "🤖" if message["role"] == "model" else "🧑"
+        with st.chat_message(message["role"], avatar=avatar):
+            st.markdown(message["content"])
+
+    # 4. 사용자 입력 처리
+    if user_prompt := st.chat_input("당신의 고민을 이야기해 주세요."):
+        
+        # 사용자 메시지 표시 및 기록
+        st.session_state['messages'].append({"role": "user", "content": user_prompt})
+        record_log("user", user_prompt)
+        with st.chat_message("user", avatar="🧑"):
+            st.markdown(user_prompt)
+
+        # Gemini 응답 생성 및 표시
+        ai_response_text = handle_gemini_response(client, user_prompt, st.session_state['model_name'])
+        
+        if ai_response_text:
+            # AI 메시지 표시 및 기록
+            st.session_state['messages'].append({"role": "model", "content": ai_response_text})
+            record_log("model", ai_response_text)
+            
+            with st.chat_message("model", avatar="🤖"):
+                st.markdown(ai_response_text)
+                
+                # AI 응답 내용에 따라 상담 링크 강조 표시
+                if "심리상담이 가능한 사이트" in ai_response_text or "심리 상담이 필요" in ai_response_text:
+                    st.link_button("👉 심리상담 웹사이트 바로가기", COUNSELING_LINK, help="국가 정신건강 정보 포털로 이동합니다.", type="primary")
+
+if __name__ == "__main__":
+    main()
